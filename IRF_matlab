@@ -1,0 +1,154 @@
+% =========================================================================
+% IRF Simulation for VAR(1): verifying R_ij(h) = A^h_{[j,.]} * delta_i
+%
+% Model: (w_t - mu) = A*(w_{t-1} - mu) + eps_t,  eps_t ~ D(0, Omega)
+%
+% Claim: E[w_{j,t+h} | eps_t = delta_i ; w_{t-1}]
+%      - E[w_{j,t+h} | eps_t = 0      ; w_{t-1}]  =  A^h_{[j,.]} * delta_i
+%
+% Strategy: for S draws, simulate two paths that share the same future
+% shocks (eps_{t+1}, ..., eps_{t+H}) but differ in the shock at t.
+% Average the difference across draws --> should converge to A^h * delta_i.
+% =========================================================================
+
+clear; clc; rng(42);
+
+%% --- Parameters ----------------------------------------------------------
+k     = 3;       % number of variables in the system
+H     = 12;      % maximum horizon
+S     = 50000;   % Monte Carlo draws (more = closer to analytical)
+
+% VAR(1) coefficient matrix A  (must be stable: max|eig(A)| < 1)
+A = [0.70,  0.20,  0.00;
+     0.10,  0.50,  0.30;
+     0.00,  0.10,  0.60];
+
+% Shock covariance (general positive-definite matrix)
+Omega = [1.0,  0.4,  0.1;
+         0.4,  1.0,  0.3;
+         0.1,  0.3,  1.0];
+L = chol(Omega, 'lower');   % Cholesky factor for drawing correlated shocks
+
+mu = zeros(k,1);            % unconditional mean (set to 0 for clarity)
+
+% Shock: unit impulse to variable i
+i_shock = 1;
+delta   = zeros(k,1);
+delta(i_shock) = 1;
+
+%% --- Check stability -----------------------------------------------------
+max_eig = max(abs(eig(A)));
+fprintf('Max |eigenvalue| of A = %.4f  (must be < 1 for stationarity)\n\n', max_eig);
+if max_eig >= 1
+    error('A is not stable -- IRF will not decay.');
+end
+
+%% --- Analytical IRF: A^h * delta ----------------------------------------
+IRF_true = zeros(H+1, k);
+for h = 0:H
+    IRF_true(h+1, :) = (A^h * delta)';
+end
+
+%% --- Monte Carlo IRF -----------------------------------------------------
+% For each draw s:
+%   - Fix w_{t-1} = mu  (demean: w_{t-1} - mu = 0)
+%   - Shocked path:    w_t^{(1)} = A*0 + delta = delta
+%   - Unshocked path:  w_t^{(0)} = A*0 + 0    = 0
+%   - Both paths share the same future shocks eps_{t+1},...,eps_{t+H}
+%   - Difference at each horizon h averages to A^h * delta
+
+IRF_mc = zeros(H+1, k);
+
+for s = 1:S
+    % Future shocks (shared by both paths): k x H
+    eps_future = L * randn(k, H);
+
+    % Initialise at h=0
+    path1 = zeros(k, H+1);   % shocked
+    path0 = zeros(k, H+1);   % unshocked
+
+    path1(:,1) = delta;       % eps_t = delta_i
+    path0(:,1) = zeros(k,1); % eps_t = 0
+
+    % Propagate forward h = 1 ... H
+    for h = 1:H
+        path1(:, h+1) = A * path1(:, h) + eps_future(:, h);
+        path0(:, h+1) = A * path0(:, h) + eps_future(:, h);
+    end
+
+    % Accumulate difference
+    IRF_mc = IRF_mc + (path1 - path0)';   % (H+1) x k
+end
+
+IRF_mc = IRF_mc / S;
+
+%% --- Numerical comparison table -----------------------------------------
+fprintf('Comparison: Analytical  vs  Monte Carlo  (S = %d draws)\n', S);
+fprintf('Shock: unit impulse to variable %d\n\n', i_shock);
+
+for j = 1:k
+    fprintf('--- Response variable j = %d ---\n', j);
+    fprintf('  h   Analytical (A^h*d)   Monte Carlo   |Difference|\n');
+    for h = 0:H
+        a = IRF_true(h+1, j);
+        m = IRF_mc(h+1,  j);
+        fprintf('  %2d      %+10.6f        %+10.6f     %.2e\n', h, a, m, abs(a-m));
+    end
+    fprintf('\n');
+end
+
+%% --- Figures -------------------------------------------------------------
+horizons  = (0:H)';
+var_names = {'w_1', 'w_2', 'w_3'};
+colors    = lines(2);
+
+figure('Name', 'IRF: Analytical vs Monte Carlo', 'Position', [80 80 1100 320]);
+
+for j = 1:k
+    subplot(1, k, j);
+    hold on; grid on;
+    plot(horizons, IRF_true(:,j), '-o', 'Color', colors(1,:), ...
+         'LineWidth', 2.0, 'MarkerSize', 5, 'DisplayName', 'Analytical: A^h\delta');
+    plot(horizons, IRF_mc(:,j),   '--s', 'Color', colors(2,:), ...
+         'LineWidth', 1.5, 'MarkerSize', 5, 'DisplayName', 'Monte Carlo');
+    yline(0, 'k:', 'HandleVisibility', 'off');
+    xlabel('Horizon h'); ylabel('Response');
+    title(sprintf('Response of %s to shock in %s', var_names{j}, var_names{i_shock}));
+    legend('Location', 'best');
+    xlim([0 H]);
+end
+sgtitle(sprintf('\\mathcal{R}_{ij}(h) = A^h_{[j,\\cdot]}\\delta_i  — VAR(1) with k=%d, S=%d', k, S), ...
+        'Interpreter', 'tex');
+
+%% --- Extra figure: show the path of A^h element (j=2, i=1) --------------
+figure('Name', 'Convergence with S', 'Position', [200 450 560 380]);
+
+% Re-run with increasing S to show convergence
+S_vec  = [100, 500, 2000, 10000, 50000];
+j_plot = 2;
+h_plot = 3;
+
+errors = zeros(size(S_vec));
+rng(0);
+for idx = 1:numel(S_vec)
+    acc = zeros(H+1, k);
+    for s = 1:S_vec(idx)
+        eps_f = L * randn(k, H);
+        p1 = zeros(k, H+1); p0 = zeros(k, H+1);
+        p1(:,1) = delta;
+        for h = 1:H
+            p1(:,h+1) = A*p1(:,h) + eps_f(:,h);
+            p0(:,h+1) = A*p0(:,h) + eps_f(:,h);
+        end
+        acc = acc + (p1-p0)';
+    end
+    acc = acc / S_vec(idx);
+    errors(idx) = abs(acc(h_plot+1, j_plot) - IRF_true(h_plot+1, j_plot));
+end
+
+loglog(S_vec, errors, 'b-o', 'LineWidth', 2, 'MarkerSize', 6); hold on;
+loglog(S_vec, 1./sqrt(S_vec), 'r--', 'LineWidth', 1.5, 'DisplayName', '1/\surd S');
+xlabel('Number of draws S'); ylabel('|MC - Analytical|');
+title(sprintf('MC convergence for R_{%d%d}(h=%d)', j_plot, i_shock, h_plot));
+legend({'|error|', '1/\surdS (reference)'}, 'Location', 'southwest');
+grid on;
